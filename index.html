@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>管理図ツール（Xbar-R・Cp/Cpk）</title>
+<style>
+  :root { --ink:#1d2733; --sub:#5b6775; --line:#d9dee5; --bg:#f6f8fa; --blue:#2b6cb0; --red:#c53030; --green:#2f855a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Hiragino Sans","Yu Gothic",sans-serif; color:var(--ink); background:var(--bg); line-height:1.6; }
+  main { max-width:960px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.lead { margin:0 0 20px; color:var(--sub); font-size:14px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 10px; }
+  textarea { width:100%; height:150px; font-family:ui-monospace,Menlo,monospace; font-size:13px; padding:8px; border:1px solid var(--line); border-radius:6px; resize:vertical; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; align-items:end; margin-top:10px; }
+  label { font-size:13px; color:var(--sub); display:block; }
+  input[type=number] { width:120px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font-size:14px; }
+  button { padding:8px 14px; border:1px solid var(--blue); background:var(--blue); color:#fff; border-radius:6px; font-size:14px; cursor:pointer; }
+  button.ghost { background:#fff; color:var(--blue); }
+  .hint { font-size:12px; color:var(--sub); margin-top:6px; }
+  .err { color:var(--red); font-size:14px; margin-top:8px; white-space:pre-wrap; }
+  canvas { width:100%; height:260px; display:block; }
+  table { border-collapse:collapse; font-size:14px; }
+  td,th { padding:4px 14px 4px 0; text-align:left; }
+  th { color:var(--sub); font-weight:600; }
+  .judge { margin-top:8px; font-weight:600; }
+  .ok { color:var(--green); } .warn { color:#b7791f; } .ng { color:var(--red); }
+  ul.alerts { margin:6px 0 0; padding-left:20px; font-size:14px; }
+  footer { font-size:12px; color:var(--sub); margin-top:24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>管理図ツール（Xbar-R・Cp/Cpk）</h1>
+  <p class="lead">測定データを貼り付けるだけで、管理図と工程能力指数を出します。データはこのページの中だけで処理され、外には送られません。</p>
+
+  <section class="card">
+    <h2>1. データを入れる</h2>
+    <textarea id="data" placeholder="1行が1つのサブグループ（群）です。数値は , スペース タブ ; のどれで区切ってもOK。&#10;例（n=5 の群が3つ）:&#10;499.7,499.8,500.1,498.5,499.2&#10;501.7,500.8,499.4,500.0,501.1&#10;500.1,499.7,499.1,500.0,499.6"></textarea>
+    <div class="row">
+      <div><label for="lsl">規格下限 LSL（任意）</label><input id="lsl" type="number" step="any"></div>
+      <div><label for="usl">規格上限 USL（任意）</label><input id="usl" type="number" step="any"></div>
+      <button id="run">管理図を作る</button>
+      <button id="sample" class="ghost">サンプルデータで試す</button>
+    </div>
+    <p class="hint">1行＝1群（n=2〜10）。群ごとの測定数がそろっていない行は無視します。見出しなど数値でない行は読み飛ばします。</p>
+    <div id="error" class="err"></div>
+  </section>
+
+  <section id="result" hidden>
+    <div class="card"><h2>Xbar 管理図（群の平均）</h2><canvas id="cx"></canvas></div>
+    <div class="card"><h2>R 管理図（群の範囲）</h2><canvas id="cr"></canvas></div>
+    <div class="card">
+      <h2>数値のまとめ</h2>
+      <table id="summary"></table>
+      <div id="judge" class="judge"></div>
+      <h2 style="margin-top:14px">異常の合図</h2>
+      <ul id="alerts" class="alerts"></ul>
+    </div>
+  </section>
+
+  <footer>
+    使っている係数：A2・D3・D4・d2（群の大きさ n ごと）。判定ルール：①管理限界（3σ）の外、②中心線の同じ側に7点連続、③7点連続で上昇または下降。
+    工程能力は、群内のばらつき σ = R-bar / d2 から求めています（Cp = (USL−LSL)/6σ、Cpk = min((USL−平均)/3σ, (平均−LSL)/3σ)）。
+    結果は目安です。実際の工程の判断は、現場のルールに従ってください。
+  </footer>
+</main>
+
+<script>
+"use strict";
+
+// 管理図の係数（群の大きさ n ごと）
+const COEF = {
+  2:{A2:1.880,D3:0,D4:3.267,d2:1.128}, 3:{A2:1.023,D3:0,D4:2.574,d2:1.693},
+  4:{A2:0.729,D3:0,D4:2.282,d2:2.059}, 5:{A2:0.577,D3:0,D4:2.114,d2:2.326},
+  6:{A2:0.483,D3:0,D4:2.004,d2:2.534}, 7:{A2:0.419,D3:0.076,D4:1.924,d2:2.704},
+  8:{A2:0.373,D3:0.136,D4:1.864,d2:2.847}, 9:{A2:0.337,D3:0.184,D4:1.816,d2:2.970},
+  10:{A2:0.308,D3:0.223,D4:1.777,d2:3.078}
+};
+
+const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
+
+// 貼り付けた文字を「群 × 測定値」の表にする
+function parseGroups(text) {
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const cells = line.trim().split(/[\s,;]+/).filter(c => c !== "");
+    if (cells.length === 0) continue;
+    const nums = cells.map(Number);
+    if (nums.some(n => !Number.isFinite(n))) continue;   // 見出しなどは読み飛ばす
+    rows.push(nums);
+  }
+  if (rows.length === 0) return { groups: [], n: 0 };
+  // いちばん多い長さ（n）の行だけを使う
+  const count = {};
+  rows.forEach(r => { count[r.length] = (count[r.length] || 0) + 1; });
+  const n = Number(Object.keys(count).sort((a, b) => count[b] - count[a] || b - a)[0]);
+  return { groups: rows.filter(r => r.length === n), n };
+}
+
+// 3つの合図。戻り値は {点の番号: [理由, ...]}
+function findSignals(values, cl, ucl, lcl, useTrend) {
+  const sig = {};
+  const add = (i, why) => { const a = (sig[i] = sig[i] || []); if (!a.includes(why)) a.push(why); };
+  values.forEach((v, i) => { if (v > ucl || v < lcl) add(i, "管理限界の外"); });
+  for (let i = 6; i < values.length; i++) {            // 7点連続して中心線の同じ側
+    const w = values.slice(i - 6, i + 1);
+    if (w.every(v => v > cl) || w.every(v => v < cl)) for (let k = i - 6; k <= i; k++) add(k, "7点連続で中心線の片側");
+  }
+  if (useTrend) for (let i = 6; i < values.length; i++) { // 7点連続で上昇または下降
+    const w = values.slice(i - 6, i + 1);
+    let up = true, down = true;
+    for (let k = 1; k < w.length; k++) { if (!(w[k] > w[k - 1])) up = false; if (!(w[k] < w[k - 1])) down = false; }
+    if (up || down) for (let k = i - 6; k <= i; k++) add(k, "7点連続で上昇/下降");
+  }
+  return sig;
+}
+
+// 計算の本体（画面とは切り離してあるので、テストしやすい）
+function analyze(groups, n, lsl, usl) {
+  const c = COEF[n];
+  if (!c) throw new Error("1群の測定数 n は 2〜10 にしてください（いまは n=" + n + "）。");
+  if (groups.length < 2) throw new Error("群が少なすぎます。2群以上、できれば20群以上入れてください。");
+  const xbar = groups.map(mean);
+  const range = groups.map(g => Math.max(...g) - Math.min(...g));
+  const xbb = mean(xbar), rbar = mean(range);
+  const xUcl = xbb + c.A2 * rbar, xLcl = xbb - c.A2 * rbar;
+  const rUcl = c.D4 * rbar, rLcl = c.D3 * rbar;
+  const sigma = rbar / c.d2;
+  const out = { n, k: groups.length, xbar, range, xbb, rbar, xUcl, xLcl, rUcl, rLcl, sigma,
+    xSig: findSignals(xbar, xbb, xUcl, xLcl, true), rSig: findSignals(range, rbar, rUcl, rLcl, false) };
+  if (Number.isFinite(lsl) && Number.isFinite(usl)) {
+    if (!(usl > lsl)) throw new Error("規格上限は規格下限より大きくしてください。");
+    out.cp = (usl - lsl) / (6 * sigma);
+    out.cpk = Math.min((usl - xbb) / (3 * sigma), (xbb - lsl) / (3 * sigma));
+  } else if (Number.isFinite(usl)) {
+    out.cpk = (usl - xbb) / (3 * sigma);
+  } else if (Number.isFinite(lsl)) {
+    out.cpk = (xbb - lsl) / (3 * sigma);
+  }
+  return out;
+}
+
+// ---- 描画 ----
+function drawChart(canvas, values, cl, ucl, lcl, sig, fmt) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const g = canvas.getContext("2d");
+  g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const padL = 56, padR = 96, padT = 14, padB = 26;
+  const all = values.concat([ucl, lcl, cl]);
+  let lo = Math.min(...all), hi = Math.max(...all);
+  const span = (hi - lo) || 1; lo -= span * 0.08; hi += span * 0.08;
+  const x = i => padL + (values.length === 1 ? 0 : i * (W - padL - padR) / (values.length - 1));
+  const y = v => padT + (hi - v) * (H - padT - padB) / (hi - lo);
+  g.font = "12px sans-serif"; g.textBaseline = "middle";
+  const line = (v, color, dash, label) => {
+    g.strokeStyle = color; g.setLineDash(dash); g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(padL, y(v)); g.lineTo(W - padR, y(v)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = color; g.textAlign = "left"; g.fillText(label + " " + fmt(v), W - padR + 6, y(v));
+  };
+  line(ucl, "#c53030", [6, 4], "UCL"); line(lcl, "#c53030", [6, 4], "LCL"); line(cl, "#2f855a", [], "CL");
+  g.strokeStyle = "#2b6cb0"; g.lineWidth = 1.5; g.beginPath();
+  values.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v))); g.stroke();
+  values.forEach((v, i) => {
+    const bad = !!sig[i];
+    g.fillStyle = bad ? "#c53030" : "#2b6cb0";
+    g.beginPath(); g.arc(x(i), y(v), bad ? 4.5 : 3, 0, Math.PI * 2); g.fill();
+  });
+  g.fillStyle = "#5b6775"; g.textAlign = "center"; g.textBaseline = "top";
+  const step = Math.max(1, Math.ceil(values.length / 15));
+  values.forEach((v, i) => { if (i % step === 0) g.fillText(String(i + 1), x(i), H - padB + 6); });
+}
+
+const fmt = v => (Math.abs(v) >= 100 ? v.toFixed(2) : v.toFixed(3));
+
+function render(res) {
+  document.getElementById("result").hidden = false;
+  drawChart(document.getElementById("cx"), res.xbar, res.xbb, res.xUcl, res.xLcl, res.xSig, fmt);
+  drawChart(document.getElementById("cr"), res.range, res.rbar, res.rUcl, res.rLcl, res.rSig, fmt);
+  const rows = [["群の数 k / 1群の測定数 n", res.k + " / " + res.n], ["全体の平均（Xbar の平均）", fmt(res.xbb)],
+    ["範囲の平均（R-bar）", fmt(res.rbar)], ["群内のばらつき σ = R-bar/d2", fmt(res.sigma)]];
+  if (res.cp !== undefined) rows.push(["Cp", res.cp.toFixed(2)]);
+  if (res.cpk !== undefined) rows.push(["Cpk", res.cpk.toFixed(2)]);
+  const table = document.getElementById("summary"); table.textContent = "";
+  rows.forEach(([a, b]) => {
+    const tr = table.insertRow(); const th = document.createElement("th"); th.textContent = a; tr.appendChild(th);
+    tr.insertCell().textContent = b;
+  });
+  const j = document.getElementById("judge");
+  if (res.cpk === undefined) { j.textContent = "規格（LSL / USL）を入れると、Cp・Cpk と判定が出ます。"; j.className = "judge"; }
+  else if (res.cpk >= 1.33) { j.textContent = "Cpk " + res.cpk.toFixed(2) + "：工程能力は十分です（目安 1.33 以上）。"; j.className = "judge ok"; }
+  else if (res.cpk >= 1.0) { j.textContent = "Cpk " + res.cpk.toFixed(2) + "：ぎりぎりです。ばらつきや平均のずれの改善を考えましょう（目安 1.00〜1.33）。"; j.className = "judge warn"; }
+  else { j.textContent = "Cpk " + res.cpk.toFixed(2) + "：不足しています。規格外が出るおそれがあります（目安 1.00 未満）。"; j.className = "judge ng"; }
+  const ul = document.getElementById("alerts"); ul.textContent = "";
+  const msgs = [];
+  [["Xbar", res.xSig], ["R", res.rSig]].forEach(([name, sig]) =>
+    Object.keys(sig).map(Number).sort((a, b) => a - b).forEach(i => msgs.push(name + " 管理図 群" + (i + 1) + "：" + sig[i].join("、"))));
+  if (msgs.length === 0) msgs.push("異常の合図はありません。");
+  msgs.forEach(m => { const li = document.createElement("li"); li.textContent = m; ul.appendChild(li); });
+}
+
+function run() {
+  const err = document.getElementById("error"); err.textContent = "";
+  try {
+    const { groups, n } = parseGroups(document.getElementById("data").value);
+    if (groups.length === 0) throw new Error("数値のデータが見つかりません。1行を1群として貼り付けてください。");
+    const lsl = parseFloat(document.getElementById("lsl").value), usl = parseFloat(document.getElementById("usl").value);
+    render(analyze(groups, n, lsl, usl));
+  } catch (e) {
+    document.getElementById("result").hidden = true;
+    err.textContent = e.message;
+  }
+}
+
+const SAMPLE = `499.7,499.8,500.1,498.5,499.2
+501.7,500.8,499.4,500.0,501.1
+500.1,499.7,499.1,500.0,499.6
+499.6,498.2,501.2,501.6,499.8
+498.4,499.9,499.7,500.6,500.6
+499.9,499.8,499.5,499.6,499.2
+503.0,500.0,499.9,499.3,501.1
+502.6,499.9,501.2,501.3,498.9
+500.3,500.8,499.9,498.6,499.8
+499.7,498.8,500.2,500.3,497.9
+499.8,499.5,505.5,500.7,498.5
+500.6,500.2,500.0,499.7,499.9
+500.2,499.4,497.9,500.3,500.4
+500.3,501.9,500.7,500.6,498.6
+500.4,499.7,500.7,500.8,498.3
+498.2,500.5,500.6,498.9,500.9
+498.5,501.3,500.1,501.1,501.3
+501.8,499.8,502.3,500.6,499.9
+501.2,502.3,501.2,499.8,502.4
+502.7,500.2,500.7,501.1,500.8
+500.7,500.2,499.8,500.9,500.2
+501.4,500.4,499.0,501.9,500.7
+500.0,500.7,501.1,499.9,500.4
+501.9,499.9,501.3,500.4,500.0
+501.3,501.4,502.5,500.9,499.4`;
+
+if (typeof document !== "undefined") {
+  document.getElementById("run").addEventListener("click", run);
+  document.getElementById("sample").addEventListener("click", () => {
+    document.getElementById("data").value = SAMPLE;
+    document.getElementById("lsl").value = "495";
+    document.getElementById("usl").value = "505";
+    run();
+  });
+  window.addEventListener("resize", () => { if (!document.getElementById("result").hidden) run(); });
+}
+if (typeof module !== "undefined") module.exports = { parseGroups, analyze, findSignals, COEF };
+</script>
+</body>
+</html>
